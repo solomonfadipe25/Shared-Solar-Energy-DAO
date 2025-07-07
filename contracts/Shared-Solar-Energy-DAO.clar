@@ -15,6 +15,13 @@
 (define-data-var proposal-counter uint u0)
 (define-data-var installation-counter uint u0)
 
+(define-constant ERR_INSUFFICIENT_STAKE (err u109))
+(define-constant ERR_STAKE_LOCKED (err u110))
+(define-constant ERR_NO_STAKE (err u111))
+
+(define-data-var total-staked-credits uint u0)
+(define-data-var reward-rate uint u5)
+
 (define-map members principal {
     investment: uint,
     energy-credits: uint,
@@ -241,3 +248,68 @@
 
 (define-read-only (get-member-vote (proposal-id uint) (voter principal))
     (map-get? member-votes {proposal-id: proposal-id, voter: voter}))
+
+
+(define-map credit-stakes principal {
+    staked-amount: uint,
+    staked-at: uint,
+    last-reward-claim: uint,
+    bonus-voting-power: uint
+})
+
+(define-public (stake-credits (amount uint))
+    (let ((member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+          (current-stake (default-to {staked-amount: u0, staked-at: u0, last-reward-claim: u0, bonus-voting-power: u0} 
+                                   (map-get? credit-stakes tx-sender))))
+        (asserts! (>= (get energy-credits member-data) amount) ERR_INSUFFICIENT_CREDITS)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (map-set members tx-sender 
+            (merge member-data {energy-credits: (- (get energy-credits member-data) amount)}))
+        (map-set credit-stakes tx-sender {
+            staked-amount: (+ (get staked-amount current-stake) amount),
+            staked-at: stacks-block-height,
+            last-reward-claim: stacks-block-height,
+            bonus-voting-power: (/ (+ (get staked-amount current-stake) amount) u10)
+        })
+        (var-set total-staked-credits (+ (var-get total-staked-credits) amount))
+        (ok true)))
+
+(define-public (unstake-credits (amount uint))
+    (let ((stake-data (unwrap! (map-get? credit-stakes tx-sender) ERR_NO_STAKE))
+          (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+          (lock-period u144))
+        (asserts! (>= (get staked-amount stake-data) amount) ERR_INSUFFICIENT_STAKE)
+        (asserts! (>= stacks-block-height (+ (get staked-at stake-data) lock-period)) ERR_STAKE_LOCKED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (map-set members tx-sender 
+            (merge member-data {energy-credits: (+ (get energy-credits member-data) amount)}))
+        (map-set credit-stakes tx-sender 
+            (merge stake-data {
+                staked-amount: (- (get staked-amount stake-data) amount),
+                bonus-voting-power: (/ (- (get staked-amount stake-data) amount) u10)
+            }))
+        (var-set total-staked-credits (- (var-get total-staked-credits) amount))
+        (ok true)))
+
+(define-public (claim-staking-rewards)
+    (let ((stake-data (unwrap! (map-get? credit-stakes tx-sender) ERR_NO_STAKE))
+          (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+          (blocks-since-claim (- stacks-block-height (get last-reward-claim stake-data)))
+          (reward-amount (/ (* (get staked-amount stake-data) blocks-since-claim (var-get reward-rate)) u100000)))
+        (asserts! (> blocks-since-claim u0) ERR_INVALID_AMOUNT)
+        (asserts! (> (get staked-amount stake-data) u0) ERR_NO_STAKE)
+        (map-set members tx-sender 
+            (merge member-data {energy-credits: (+ (get energy-credits member-data) reward-amount)}))
+        (map-set credit-stakes tx-sender 
+            (merge stake-data {last-reward-claim: stacks-block-height}))
+        (ok reward-amount)))
+
+(define-read-only (get-stake-info (member principal))
+    (map-get? credit-stakes member))
+
+(define-read-only (calculate-total-voting-power (member principal))
+    (let ((member-data (default-to {investment: u0, energy-credits: u0, voting-power: u0, joined-at: u0} 
+                                  (map-get? members member)))
+          (stake-data (default-to {staked-amount: u0, staked-at: u0, last-reward-claim: u0, bonus-voting-power: u0} 
+                                 (map-get? credit-stakes member))))
+        (+ (get voting-power member-data) (get bonus-voting-power stake-data))))
